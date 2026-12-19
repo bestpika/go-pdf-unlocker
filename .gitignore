@@ -1,0 +1,9 @@
+/dist/
+/files/
+/go-pdf-unlocker
+*.exe
+*.[pP][dD][fF]
+*.[tT][sS][vV]
+password.txt
+passwords.txt
+.passwords-*.tmp
