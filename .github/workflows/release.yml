@@ -1,0 +1,113 @@
+name: 版本發布
+
+on:
+  push:
+    branches: [master]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: write
+
+concurrency: release-${{ github.sha }}
+
+jobs:
+  release:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 檢查版號、Tag 與發布說明
+        id: check
+        env:
+          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $pattern = '(?m)^\s*const\s+version\s*=\s*"([^"]+)"'
+          $version = [regex]::Match((Get-Content main.go -Raw), $pattern).Groups[1].Value
+          if ($version -notmatch '^([0-9]{4})\.([1-9][0-9]{0,2})\.[1-9][0-9]*$' -or
+              $Matches[1] -eq '0000' -or [int]$Matches[2] -gt ([datetime]::new([int]$Matches[1], 12, 31)).DayOfYear) {
+            throw 'main.go 版號錯誤，請使用「西元年.當年日序.更版次數」。'
+          }
+          $tag = "v$version"
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -cne $tag) {
+              throw "推送的 Tag 與程式版號不符，預期為 $tag。"
+            }
+          } else {
+            $before = git show "${env:BEFORE}:main.go"
+            if ([regex]::Match(($before -join "`n"), $pattern).Groups[1].Value -eq $version) {
+              Write-Host "版號仍為 $version，略過發布。"
+              exit 0
+            }
+          }
+
+          $draft = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == `"$tag`") | .draft"
+          if ($draft -eq 'false') {
+            Write-Host "$tag 已發布，略過。"
+            exit 0
+          }
+          if ((git tag --list $tag) -and (git rev-parse "refs/tags/${tag}^{commit}") -ne (git rev-parse HEAD)) {
+            throw "$tag 已指向其他提交，無法發布。"
+          }
+
+          $section = "(?ms)^## $([regex]::Escape($version))(?:[ \t]+[^\r\n]*)?\r?\n(.*?)(?=^## |\z)"
+          $notes = [regex]::Match((Get-Content CHANGELOG.md -Raw), $section).Groups[1].Value.Trim()
+          if (!$notes) { throw "CHANGELOG.md 缺少 $version 的發布說明。" }
+          Set-Content "$env:RUNNER_TEMP/notes.md" $notes -Encoding utf8NoBOM
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "draft=$draft" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-go@v7
+        if: steps.check.outputs.tag
+        with:
+          go-version-file: go.mod
+          go-version-file-latest-patch: true
+
+      - name: 測試、編譯並壓縮六個平台版本
+        if: steps.check.outputs.tag
+        env:
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          go test ./...
+          go vet ./...
+          ./build.ps1
+          $version = $env:TAG.Substring(1)
+          $files = Get-ChildItem dist -File
+          if ($files.Count -ne 6) { throw '預期應有六個執行檔。' }
+          foreach ($file in $files) {
+            $name = $file.BaseName -replace '^go-pdf-unlocker-', "go-pdf-unlocker-$version-"
+            if ($file.Extension -eq '.exe') {
+              Compress-Archive -LiteralPath $file.FullName -DestinationPath "dist/$name.zip"
+            } else {
+              tar -czf "dist/$name.tar.gz" -C dist $file.Name
+            }
+          }
+
+      - name: 建立版本 Tag 並發布 GitHub Release
+        if: steps.check.outputs.tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.check.outputs.tag }}
+          DRAFT: ${{ steps.check.outputs.draft }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:TAG
+          $assets = Get-ChildItem dist/*.zip, dist/*.tar.gz -File
+          if ($assets.Count -ne 6) { throw '預期應有六個壓縮檔。' }
+          if (!(git tag --list $tag)) {
+            gh api "repos/$env:GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$(git rev-parse HEAD)" --silent
+          }
+          if ($env:DRAFT -ne 'true') {
+            gh release create $tag --verify-tag --draft --title $tag --notes-file "$env:RUNNER_TEMP/notes.md"
+          }
+          gh release upload $tag $assets.FullName --clobber
+          gh release edit $tag --draft=false --title $tag --notes-file "$env:RUNNER_TEMP/notes.md"
