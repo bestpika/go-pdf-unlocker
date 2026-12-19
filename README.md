@@ -19,6 +19,27 @@
 
 這會遞迴掃描指定目錄，並在該目錄讀寫 `passwords.tsv`。macOS 與 Linux 可執行例如 `./go-pdf-unlocker-linux-amd64 -path ./files`，請依平台換用對應檔名。
 
+## 指定密碼或密碼檔
+
+使用 `-pswd` 或 `-password` 可直接處理整批 PDF，無須建立或填寫密碼表。兩個參數擇一使用，可搭配 `-path`。
+
+```powershell
+.\go-pdf-unlocker-windows-amd64.exe -pswd '範例密碼'
+.\go-pdf-unlocker-windows-amd64.exe -path "D:\我的帳單" -password '範例密碼'
+```
+
+直接提供密碼時完全略過 `passwords.tsv`，不會把密碼寫入表格。密碼錯誤時只回報失敗。**命令列中的密碼可能出現在終端機歷程或系統程序清單。** 也可以指定已存在的密碼檔：
+
+```powershell
+.\go-pdf-unlocker-windows-amd64.exe -path "D:\我的帳單" -pswd "D:\私人資料\password.txt"
+.\go-pdf-unlocker-windows-amd64.exe -path "D:\我的帳單" -password ".\分組.tsv"
+```
+
+- `.tsv`：改用這份表格分組，新增紀錄也補到這份表格。表內檔名仍相對於掃描根目錄。
+- 其他檔案：不限副檔名，也可無副檔名。整行 UTF-8 文字就是這批 PDF 的密碼，保留前後空白及開頭的零，行尾可換行。空檔或多行檔會回報錯誤。此模式不讀寫 TSV。
+
+密碼檔的相對路徑以目前工作目錄為準。若參數與已有檔案同名，優先當成檔案。絕對路徑、以 `./` 或 `../` 開頭的路徑以及 `.txt`、`.tsv` 結尾的值，都必須指向現有檔案。密碼本身若符合這些條件，請改存入單行文字檔。
+
 ## 密碼表
 
 可以事先準備 `passwords.tsv`，第一次執行就會處理有密碼的檔案。第一列為欄名，後續每列兩欄，以一個 Tab 分隔。空白密碼也要保留分隔字元。
