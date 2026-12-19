@@ -4,7 +4,7 @@
 
 ## 使用方式
 
-下載或編譯符合系統及處理器架構的單一執行檔，無須另外安裝 Go 或 PDF 工具。以下以 Windows x64 為例。
+從 [GitHub Releases](https://github.com/bestpika/go-pdf-unlocker/releases) 下載符合系統及處理器架構的壓縮檔並解壓縮，或自行編譯。使用時無須另外安裝 Go 或 PDF 工具。以下以 Windows x64 為例。
 
 1. 將 PDF 放在執行檔旁，或放在執行檔旁的 `files` 資料夾內。
 2. 在 PowerShell 執行 `.\go-pdf-unlocker-windows-amd64.exe`。第一次有待處理檔案時，工具會在執行檔旁建立 `passwords.tsv`。
@@ -66,5 +66,21 @@ go vet ./...
 ```
 
 `dist/` 會產生 Windows、macOS 和 Linux 各 `amd64` 與 `arm64` 的執行檔。`amd64` 適用 Intel 或 AMD x64，Apple Silicon 請選 `darwin-arm64`。
+
+## 自動發布
+
+GitHub Actions 支援兩種發布方式：
+
+- **推送至 `master`**：更新 `main.go` 的 `const version`，在 `CHANGELOG.md` 加入對應版本的說明。程式與文件可分開提交，請一起推送。推送前後版號不同時，工作流程會建立 `v` 加版號的 Tag 並發布。版號不變時略過。
+- **手動推送版本 Tag**：在要發布的提交建立並推送 Tag，無須再次升版。該提交須包含發布工作流程，Tag 須與程式版號相符。例如發布 `2026.353.1`：
+
+  ```powershell
+  git tag v2026.353.1
+  git push origin v2026.353.1
+  ```
+
+兩種方式都會先檢查變更紀錄、執行測試及編譯。每個版本提供六個壓縮檔：Windows 使用 ZIP，macOS 與 Linux 使用 tar.gz。每個壓縮檔只含該平台的執行檔。
+
+若上傳中斷，請在 GitHub Actions 重新執行原本失敗的工作流程。已發布的版本會略過，既有 Tag 不會被移動。
 
 詳見[專案規格](SPEC.md)與[變更紀錄](CHANGELOG.md)。

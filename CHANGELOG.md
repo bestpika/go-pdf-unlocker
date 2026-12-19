@@ -9,3 +9,4 @@
 - 可用 `-pswd` 或 `-password` 指定共用密碼、單行文字檔或自訂 TSV 密碼表。
 - 檢查加密狀態，以已知密碼另存解鎖副本，保留原檔與既有輸出。
 - 支援 Windows、macOS、Linux 的 x64 與 ARM64 單檔建置。
+- 推送至 `master` 並變更版號時，自動建立版本 Tag、打包六個平台版本並發布 GitHub Release。也可手動推送符合程式版號的 Tag 發布。
