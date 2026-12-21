@@ -9,23 +9,32 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"unicode/utf8"
 )
 
 type entry struct {
+	target
 	name     string
 	password string
+	matched  bool
+	files    []string
 }
 
 func passwordSource(root, value string) (password, table string, err error) {
 	if value == "" {
-		return "", filepath.Join(root, "passwords.tsv"), nil
+		table = filepath.Join(root, "passwords.tsv")
+		if _, err := os.Stat(table); !errors.Is(err, fs.ErrNotExist) {
+			return "", table, err
+		}
+		value = filepath.Join(root, "password.txt")
 	}
 	ext := strings.ToLower(filepath.Ext(value))
 	info, err := os.Stat(value)
 	if err != nil {
+		if table != "" && errors.Is(err, fs.ErrNotExist) {
+			return "", table, nil
+		}
 		path := filepath.ToSlash(value)
 		if filepath.IsAbs(value) || strings.HasPrefix(path, "./") || strings.HasPrefix(path, "../") ||
 			ext == ".tsv" || ext == ".txt" || errors.Is(err, fs.ErrPermission) {
@@ -54,41 +63,37 @@ func passwordSource(root, value string) (password, table string, err error) {
 	return password, "", nil
 }
 
-func fileKey(name string) string {
-	if runtime.GOOS == "windows" {
-		return strings.ToLower(filepath.ToSlash(name))
+type rules map[target]*entry
+
+func (r rules) match(path string) *entry {
+	// 依優先順序比對，較廣的規則也要標記，避免誤報找不到檔案。
+	var best *entry
+	check := func(key target) {
+		if row := r[key]; row != nil {
+			row.matched = true
+			if best == nil {
+				best = row
+			}
+		}
 	}
-	return name
+	path = fileKey(path)
+	check(target{path, false})
+	dir := filepath.Dir(path)
+	check(target{dir, false})
+	for {
+		check(target{dir, true})
+		parent := filepath.Dir(dir)
+		if dir == parent {
+			return best
+		}
+		dir = parent
+	}
 }
 
-func syncPasswords(path string, pending []string) ([]entry, int, error) {
-	var rows []entry
-	seen := make(map[string]bool)
-	f, err := os.Open(path)
-	if err == nil {
-		rows, err = readPasswords(f, seen)
-		f.Close()
-		if err != nil {
-			return nil, 0, err
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, 0, err
-	}
-
-	original := len(rows)
-	for _, name := range pending {
-		if !seen[fileKey(name)] {
-			rows = append(rows, entry{name: name})
-		}
-	}
-	added := len(rows) - original
-	if added == 0 {
-		return rows, 0, nil
-	}
-
+func writePasswords(path string, rows []*entry) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".passwords-*.tmp")
 	if err != nil {
-		return nil, 0, err
+		return err
 	}
 	defer os.Remove(tmp.Name())
 	w := csv.NewWriter(tmp)
@@ -100,15 +105,20 @@ func syncPasswords(path string, pending []string) ([]entry, int, error) {
 	}
 	w.Flush()
 	if err := errors.Join(w.Error(), tmp.Close()); err != nil {
-		return nil, 0, err
+		return err
 	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
-		return nil, 0, err
-	}
-	return rows, added, nil
+	return os.Rename(tmp.Name(), path)
 }
 
-func readPasswords(in io.Reader, seen map[string]bool) ([]entry, error) {
+func readPasswords(path, root string, index rules) ([]*entry, error) {
+	in, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer in.Close()
 	r := csv.NewReader(in)
 	r.Comma = '\t'
 	r.FieldsPerRecord = 2
@@ -116,7 +126,7 @@ func readPasswords(in io.Reader, seen map[string]bool) ([]entry, error) {
 	if err != nil || header[0] != "filename" || header[1] != "password" {
 		return nil, errors.New("第 1 行應為 filename 和 password，請用 Tab 分隔")
 	}
-	var rows []entry
+	var rows []*entry
 	for {
 		fields, err := r.Read()
 		if err == io.EOF {
@@ -134,14 +144,16 @@ func readPasswords(in io.Reader, seen map[string]bool) ([]entry, error) {
 		if !utf8.ValidString(name) || !utf8.ValidString(fields[1]) {
 			return nil, fmt.Errorf("第 %d 行不是有效的 UTF-8", line)
 		}
-		if !filepath.IsLocal(name) || !fs.ValidPath(filepath.ToSlash(name)) || !strings.EqualFold(filepath.Ext(name), ".pdf") {
-			return nil, fmt.Errorf("第 %d 行請使用目錄內的 PDF 相對路徑", line)
+		scope, err := parseTarget(root, name)
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 行：%w", line, err)
 		}
-		key := fileKey(name)
-		if seen[key] {
-			return nil, fmt.Errorf("第 %d 行檔名重複", line)
+		key := target{fileKey(scope.path), scope.recursive}
+		if index[key] != nil {
+			return nil, fmt.Errorf("第 %d 行路徑規則重複", line)
 		}
-		seen[key] = true
-		rows = append(rows, entry{name, fields[1]})
+		row := &entry{target: scope, name: name, password: fields[1]}
+		index[key] = row
+		rows = append(rows, row)
 	}
 }

@@ -58,7 +58,7 @@ func absent(t *testing.T, root, name string) {
 func batch(t *testing.T, root string, recursive bool, want int) string {
 	t.Helper()
 	var log bytes.Buffer
-	if code := run(root, recursive, "", &log); code != want {
+	if code := run(target{root, recursive}, !recursive, "", &log); code != want {
 		t.Fatalf("結束代碼 %d，預期 %d：\n%s", code, want, log.String())
 	}
 	return log.String()
@@ -80,7 +80,7 @@ func TestDirectPassword(t *testing.T) {
 
 	put(t, root, "子目錄/b.pdf", locked)
 	put(t, root, "passwords.tsv", []byte("格式錯誤"))
-	if cli([]string{"-path", root, "-password=00123abc"}, &log) != 0 {
+	if cli([]string{"-path", "*", "-password=00123abc"}, &log) != 0 {
 		t.Fatal(log.String())
 	}
 	get(t, root, "子目錄/b-unlocked.pdf")
@@ -93,7 +93,7 @@ func TestDirectPassword(t *testing.T) {
 		t.Fatal("指定密碼錯誤時不應改用 TSV")
 	}
 	absent(t, root, "c-unlocked.pdf")
-	for _, args := range [][]string{{"-path", "a.pdf"}, {"-path", ""}, {"-pswd="}, {"-pswd", "00123abc", "-password", "wrong"}} {
+	for _, args := range [][]string{{"-path", "a.pdf*"}, {"-path", "*.pdf"}, {"-path", "passwords.tsv"}, {"-path", ""}, {"-pswd="}, {"-pswd", "00123abc", "-password", "wrong"}} {
 		if cli(args, &log) != 2 {
 			t.Fatal("應拒絕無效參數")
 		}

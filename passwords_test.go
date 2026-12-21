@@ -22,7 +22,7 @@ func TestPasswordFiles(t *testing.T) {
 
 	put(t, root, "子目錄/b.pdf", makePDF(t, "newgroup"))
 	put(t, dir, "分組.tsv", []byte("filename\tpassword\na.pdf\tnewgroup\n"))
-	if cli([]string{"-password", filepath.Join(dir, "分組.tsv"), "-path", root}, &log) != 0 {
+	if cli([]string{"-password", filepath.Join(dir, "分組.tsv"), "-path", filepath.Join(root, "*")}, &log) != 0 {
 		t.Fatal(log.String())
 	}
 	get(t, root, "子目錄/b-unlocked.pdf")
@@ -45,7 +45,7 @@ func TestPasswordFiles(t *testing.T) {
 func TestInvalidTable(t *testing.T) {
 	root := t.TempDir()
 	put(t, root, "a.pdf", makePDF(t, "secret"))
-	for _, bad := range []string{"a.pdf\tsecret", "b.pdf", "b.pdf\tsecret\tx", "\tsecret", "../b.pdf\tsecret", "/b.pdf\tsecret", "b.pdf\t\"secret"} {
+	for _, bad := range []string{"a.pdf\tsecret", "b.pdf", "b.pdf\tsecret\tx", "\tsecret", "a/**\tsecret", "*.pdf\tsecret", filepath.Join(root, "a.pdf") + "\tsecret", "b.pdf\t\"secret"} {
 		table := "filename\tpassword\na.pdf\tsecret\n" + bad + "\n"
 		put(t, root, "passwords.tsv", []byte(table))
 		log := batch(t, root, true, 2)
@@ -54,17 +54,93 @@ func TestInvalidTable(t *testing.T) {
 		}
 		absent(t, root, "a-unlocked.pdf")
 	}
+	put(t, root, "passwords.tsv", []byte("filename\tpassword\na.pdf*\tsecret\n"))
+	batch(t, root, true, 2)
+	absent(t, root, "a-unlocked.pdf")
 }
 
 func TestPreservePassword(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "passwords.tsv")
 	put(t, root, "passwords.tsv", []byte("filename\tpassword\r\na.pdf\t\" 001\txyz \"\r\n"))
-	if _, _, err := syncPasswords(path, []string{"b.pdf"}); err != nil {
+	rows, err := readPasswords(path, root, make(rules))
+	if err != nil {
 		t.Fatal(err)
 	}
-	rows, added, err := syncPasswords(path, []string{"a.pdf", "b.pdf"})
-	if err != nil || added != 0 || len(rows) != 2 || rows[0].password != " 001\txyz " || rows[1].password != "" {
-		t.Fatal("應保留密碼內容與空白列", err)
+	if err := writePasswords(path, append(rows, &entry{name: "b.pdf"})); err != nil {
+		t.Fatal(err)
 	}
+	if string(get(t, root, "passwords.tsv")) != "filename\tpassword\r\na.pdf\t\" 001\txyz \"\r\nb.pdf\t\r\n" {
+		t.Fatal("應保留密碼內容與空白列")
+	}
+}
+
+func TestDefaultPasswordFile(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "a.pdf", makePDF(t, " 0123 "))
+	put(t, root, "b.pdf", makePDF(t, "table-pass"))
+	put(t, root, "password.txt", []byte(" 0123 \r\n"))
+	var log bytes.Buffer
+	if cli([]string{"-path", filepath.Join(root, "a.pdf")}, &log) != 0 {
+		t.Fatal(log.String())
+	}
+	get(t, root, "a-unlocked.pdf")
+	absent(t, root, "b-unlocked.pdf")
+	absent(t, root, "passwords.tsv")
+
+	put(t, root, "password.txt", []byte("line1\nline2"))
+	batch(t, root, false, 2)
+	absent(t, root, "passwords.tsv")
+	put(t, root, "passwords.tsv", []byte("filename\tpassword\nb.pdf\ttable-pass\n"))
+	batch(t, root, false, 0)
+	get(t, root, "b-unlocked.pdf")
+}
+
+func TestPathScope(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	root := filepath.Join(dir, "帳單")
+	locked := makePDF(t, "same")
+	put(t, root, "a.pdf", locked)
+	put(t, root, "子目錄/b.pdf", locked)
+	put(t, dir, "其他/c.pdf", locked)
+	table := "filename\tpassword\n*\tsame\n../其他/*\t\n"
+	put(t, root, "passwords.tsv", []byte(table))
+	var log bytes.Buffer
+	if cli([]string{"-path", "帳單"}, &log) != 0 {
+		t.Fatal(log.String())
+	}
+	get(t, root, "a-unlocked.pdf")
+	absent(t, root, "子目錄/b-unlocked.pdf")
+	absent(t, dir, "其他/c-unlocked.pdf")
+	if cli([]string{"-path", "帳單*"}, &log) != 0 {
+		t.Fatal(log.String())
+	}
+	get(t, root, "子目錄/b-unlocked.pdf")
+	absent(t, dir, "其他/c-unlocked.pdf")
+	batch(t, root, false, 0)
+	get(t, dir, "其他/c-unlocked.pdf")
+	if string(get(t, root, "passwords.tsv")) != table {
+		t.Fatal("目錄規則涵蓋的檔案不應補列")
+	}
+}
+
+func TestDirectoryRules(t *testing.T) {
+	root, other := t.TempDir(), t.TempDir()
+	put(t, root, "files/甲/指定.pdf", makePDF(t, "single"))
+	put(t, root, "files/甲/同層.pdf", makePDF(t, "folder"))
+	put(t, root, "files/甲/子目錄/a.pdf", makePDF(t, "nested"))
+	put(t, root, "files/乙/b.pdf", makePDF(t, "parent"))
+	put(t, other, "c.pdf", makePDF(t, "parent"))
+	put(t, other, "略過/d.pdf", makePDF(t, "parent"))
+	table := "filename\tpassword\nfiles/甲/\tfolder\n" + filepath.Join(root, "files/甲/指定.pdf") +
+		"\tsingle\nfiles/甲/*\tnested\nfiles/*\tparent\n" + other + "\t\n"
+	put(t, root, "passwords.tsv", []byte(table))
+	log := batch(t, root, false, 0)
+	if !strings.Contains(log, "掃描檔案：5") || !strings.Contains(log, "解鎖成功：5") ||
+		strings.Contains(log, "[略過]") || string(get(t, root, "passwords.tsv")) != table {
+		t.Fatal(log)
+	}
+	get(t, other, "c-unlocked.pdf")
+	absent(t, other, "略過/d-unlocked.pdf")
 }

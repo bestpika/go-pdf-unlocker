@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-const version = "2026.353.1"
+const version = "2026.355.1"
 
 func main() {
 	os.Exit(cli(os.Args[1:], os.Stdout))
@@ -22,9 +22,9 @@ func cli(args []string, out io.Writer) int {
 	flags := flag.NewFlagSet("go-pdf-unlocker", flag.ContinueOnError)
 	flags.SetOutput(out)
 	var path, password string
-	flags.Func("path", "指定要遞迴掃描的目錄，省略時處理執行檔同層及 files 子目錄", func(value string) error {
+	flags.Func("path", "指定 PDF 或目錄，目錄末尾加 * 可包含子目錄；省略時處理執行檔同層、files 子目錄及密碼表指定位置", func(value string) error {
 		if value == "" {
-			return errors.New("目錄不可為空")
+			return errors.New("路徑不可為空")
 		}
 		path = value
 		return nil
@@ -48,65 +48,89 @@ func cli(args []string, out io.Writer) int {
 		flags.Usage()
 		return 2
 	}
-	var root string
-	var err error
 	if path == "" {
-		root, err = os.Executable()
-		root = filepath.Dir(root)
-	} else {
-		root, err = filepath.Abs(path)
+		exe, err := os.Executable()
+		if err != nil {
+			fmt.Fprintln(out, "無法定位執行檔：", err)
+			return 2
+		}
+		return run(target{path: filepath.Dir(exe)}, true, password, out)
 	}
+	scope, err := parseTarget("", path)
 	if err != nil {
-		fmt.Fprintln(out, "無法定位目錄：", err)
+		fmt.Fprintln(out, "路徑參數錯誤：", err)
 		return 2
 	}
-	return run(root, path != "", password, out)
+	return run(scope, false, password, out)
 }
 
-func run(root string, recursive bool, value string, out io.Writer) int {
+func run(scope target, defaults bool, value string, out io.Writer) int {
+	root := scope.path
+	info, err := os.Lstat(root)
+	if err != nil {
+		fmt.Fprintln(out, "無法存取指定路徑：", err)
+		return 2
+	}
+	switch {
+	case !info.IsDir():
+		if scope.recursive || !info.Mode().IsRegular() || !strings.EqualFold(filepath.Ext(root), ".pdf") {
+			fmt.Fprintln(out, "請指定 PDF 或目錄，只有目錄可以加上 *。")
+			return 2
+		}
+		fmt.Fprintln(out, "指定 PDF：", root)
+		root = filepath.Dir(root)
+	case defaults:
+		fmt.Fprintln(out, "掃描執行檔同層、files 子目錄及密碼表指定位置：", root)
+	case scope.recursive:
+		fmt.Fprintln(out, "遞迴掃描目錄：", root)
+	default:
+		fmt.Fprintln(out, "掃描目錄直屬檔案：", root)
+	}
 	password, table, err := passwordSource(root, value)
 	if err != nil {
 		fmt.Fprintln(out, "密碼參數錯誤：", err)
 		return 2
 	}
-	if recursive {
-		fmt.Fprintln(out, "遞迴掃描目錄：", root)
-	} else {
-		fmt.Fprintln(out, "掃描執行檔同層及 files 子目錄：", root)
+	index := make(rules)
+	var rows []*entry
+	if table != "" {
+		rows, err = readPasswords(table, root, index)
+		if err != nil {
+			fmt.Fprintf(out, "無法處理 %s：%v\n", table, err)
+			return 2
+		}
+	}
+	files, err := scan(scope, defaults, rows)
+	if err != nil {
+		fmt.Fprintln(out, "無法掃描路徑：", err)
+		return 2
+	}
+	if table == "" {
+		rows = []*entry{{password: password, matched: true}}
 	}
 
 	var plain, existing, failed, missing, success int
-	var pending []string
-	// 保留已略過的檔名，讀表時才能區分已略過與已移除的檔案。
-	scanned := make(map[string]string)
-	err = fs.WalkDir(os.DirFS(root), ".", func(name string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if name == "." && !d.IsDir() {
-			return errors.New("指定路徑不是目錄")
-		}
-		if d.IsDir() {
-			if !recursive && name != "." && !strings.Contains(name, "/") && fileKey(name) != "files" {
-				return fs.SkipDir
+	original := len(rows)
+	for _, src := range files {
+		name := displayName(root, src)
+		var row *entry
+		if table == "" {
+			row = rows[0]
+		} else {
+			if invalid := index[target{fileKey(src), true}]; invalid != nil {
+				fmt.Fprintf(out, "無法處理 %s：%s 指向 PDF，只有目錄可以加上 *。\n", table, invalid.name)
+				return 2
 			}
-			return nil
+			row = index.match(src)
 		}
-		lower := strings.ToLower(name)
-		if !d.Type().IsRegular() || !strings.HasSuffix(lower, ".pdf") || strings.HasSuffix(lower, "-unlocked.pdf") {
-			return nil
-		}
-		key := fileKey(name)
-		scanned[key] = ""
-		src := filepath.Join(root, name)
 		if _, err := os.Lstat(outputName(src)); err == nil {
 			existing++
 			fmt.Fprintf(out, "[略過] %s：解鎖檔案已存在\n", name)
-			return nil
+			continue
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			failed++
 			fmt.Fprintf(out, "[失敗] %s：無法檢查輸出檔案：%v\n", name, err)
-			return nil
+			continue
 		}
 		encrypted, err := isEncrypted(src)
 		switch {
@@ -117,29 +141,20 @@ func run(root string, recursive bool, value string, out io.Writer) int {
 			plain++
 			fmt.Fprintf(out, "[略過] %s：未加密\n", name)
 		default:
-			pending = append(pending, name)
-			scanned[key] = src
+			if row == nil {
+				row = &entry{name: name, matched: true}
+				rows = append(rows, row)
+			}
+			row.files = append(row.files, src)
 		}
-		return nil
-	})
-	if err != nil {
-		fmt.Fprintln(out, "無法掃描目錄：", err)
-		return 2
 	}
-
-	var rows []entry
-	var added int
-	if password != "" {
-		for _, name := range pending {
-			rows = append(rows, entry{name: name})
-		}
-	} else {
-		rows, added, err = syncPasswords(table, pending)
-		if err != nil {
+	added := len(rows) - original
+	if added > 0 {
+		if err := writePasswords(table, rows); err != nil {
 			fmt.Fprintf(out, "無法處理 %s：%v\n", table, err)
 			return 2
 		}
-		for _, row := range rows[len(rows)-added:] {
+		for _, row := range rows[original:] {
 			fmt.Fprintf(out, "[新增] %s：已加入 %s\n", row.name, filepath.Base(table))
 		}
 	}
@@ -149,33 +164,33 @@ func run(root string, recursive bool, value string, out io.Writer) int {
 		if row.password != "" {
 			password = row.password
 		}
-		src, found := scanned[fileKey(row.name)]
-		switch {
-		case !found:
-			fmt.Fprintf(out, "[略過] %s：掃描範圍內找不到檔案\n", row.name)
-		case src == "":
-			continue
-		case password == "":
-			missing++
-			fmt.Fprintf(out, "[略過] %s：尚未填寫密碼\n", row.name)
-		default:
+		if !row.matched {
+			fmt.Fprintf(out, "[略過] %s：掃描範圍內找不到符合的 PDF\n", row.name)
+		}
+		for _, src := range row.files {
+			name := displayName(root, src)
+			if password == "" {
+				missing++
+				fmt.Fprintf(out, "[略過] %s：尚未填寫密碼\n", name)
+				continue
+			}
 			if err := unlock(src, password); err != nil {
 				failed++
-				fmt.Fprintf(out, "[失敗] %s：%v\n", row.name, err)
+				fmt.Fprintf(out, "[失敗] %s：%v\n", name, err)
 				continue
 			}
 			success++
-			fmt.Fprintf(out, "[成功] %s\n", row.name)
+			fmt.Fprintf(out, "[成功] %s\n", name)
 		}
 	}
-	if len(scanned) == 0 {
+	if len(files) == 0 {
 		fmt.Fprintln(out, "找不到 PDF 檔案。")
 	}
 	if missing > 0 {
 		fmt.Fprintf(out, "請在 %s 填寫密碼後再次執行。\n", table)
 	}
 	fmt.Fprintf(out, "\n執行結果\n掃描檔案：%d\n未加密：%d\n已有輸出：%d\n新增紀錄：%d\n解鎖成功：%d\n解鎖失敗：%d\n缺少密碼：%d\n",
-		len(scanned), plain, existing, added, success, failed, missing)
+		len(files), plain, existing, added, success, failed, missing)
 	if failed > 0 {
 		return 1
 	}
