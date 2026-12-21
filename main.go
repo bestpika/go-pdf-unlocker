@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-const version = "2026.355.1"
+const version = "2026.355.2"
 
 func main() {
 	os.Exit(cli(os.Args[1:], os.Stdout))
@@ -35,7 +35,7 @@ func cli(args []string, out io.Writer) int {
 		password = value
 		return nil
 	}
-	flags.Func("pswd", "指定開啟密碼、單行密碼檔或 TSV 密碼表路徑", setPassword)
+	flags.Func("pswd", "指定開啟密碼、文字密碼檔或 TSV 密碼表路徑", setPassword)
 	flags.Func("password", "同 -pswd", setPassword)
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -86,7 +86,7 @@ func run(scope target, defaults bool, value string, out io.Writer) int {
 	default:
 		fmt.Fprintln(out, "掃描目錄直屬檔案：", root)
 	}
-	password, table, err := passwordSource(root, value)
+	passwords, table, err := passwordSource(root, value)
 	if err != nil {
 		fmt.Fprintln(out, "密碼參數錯誤：", err)
 		return 2
@@ -106,7 +106,7 @@ func run(scope target, defaults bool, value string, out io.Writer) int {
 		return 2
 	}
 	if table == "" {
-		rows = []*entry{{password: password, matched: true}}
+		rows = []*entry{{matched: true}}
 	}
 
 	var plain, existing, failed, missing, success int
@@ -159,6 +159,7 @@ func run(scope target, defaults bool, value string, out io.Writer) int {
 		}
 	}
 
+	var password string
 	for _, row := range rows {
 		// 即使檔案不在待處理清單，該列仍可開始新的密碼群組。
 		if row.password != "" {
@@ -169,12 +170,27 @@ func run(scope target, defaults bool, value string, out io.Writer) int {
 		}
 		for _, src := range row.files {
 			name := displayName(root, src)
-			if password == "" {
+			candidates := passwords
+			if table != "" {
+				if password == "" {
+					candidates = nil
+				} else {
+					candidates = []string{password}
+				}
+			}
+			if len(candidates) == 0 {
 				missing++
 				fmt.Fprintf(out, "[略過] %s：尚未填寫密碼\n", name)
 				continue
 			}
-			if err := unlock(src, password); err != nil {
+			var err error
+			for _, candidate := range candidates {
+				err = unlock(src, candidate)
+				if err == nil || !errors.Is(err, errWrongPassword) {
+					break
+				}
+			}
+			if err != nil {
 				failed++
 				fmt.Fprintf(out, "[失敗] %s：%v\n", name, err)
 				continue

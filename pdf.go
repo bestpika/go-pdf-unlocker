@@ -13,6 +13,8 @@ import (
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 )
 
+var errWrongPassword = errors.New("密碼錯誤")
+
 func outputName(src string) string {
 	return strings.TrimSuffix(src, filepath.Ext(src)) + "-unlocked.pdf"
 }
@@ -51,7 +53,7 @@ func unlock(src, password string) error {
 	conf.UserPW = password
 	err = api.Decrypt(context.Background(), in, out, conf)
 	if errors.Is(err, pdfcpu.ErrWrongPassword) {
-		err = errors.New("密碼錯誤")
+		err = errWrongPassword
 	}
 	if err = errors.Join(err, out.Close()); err != nil {
 		return errors.Join(err, os.Remove(dst))

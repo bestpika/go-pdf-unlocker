@@ -21,11 +21,13 @@ type entry struct {
 	files    []string
 }
 
-func passwordSource(root, value string) (password, table string, err error) {
+const maxPasswords = 10
+
+func passwordSource(root, value string) (passwords []string, table string, err error) {
 	if value == "" {
 		table = filepath.Join(root, "passwords.tsv")
 		if _, err := os.Stat(table); !errors.Is(err, fs.ErrNotExist) {
-			return "", table, err
+			return nil, table, err
 		}
 		value = filepath.Join(root, "password.txt")
 	}
@@ -33,34 +35,49 @@ func passwordSource(root, value string) (password, table string, err error) {
 	info, err := os.Stat(value)
 	if err != nil {
 		if table != "" && errors.Is(err, fs.ErrNotExist) {
-			return "", table, nil
+			return nil, table, nil
 		}
 		path := filepath.ToSlash(value)
 		if filepath.IsAbs(value) || strings.HasPrefix(path, "./") || strings.HasPrefix(path, "../") ||
 			ext == ".tsv" || ext == ".txt" || errors.Is(err, fs.ErrPermission) {
-			return "", "", errors.New("找不到密碼檔或無法存取，請確認路徑及讀取權限")
+			return nil, "", errors.New("找不到密碼檔或無法存取，請確認路徑及讀取權限")
 		}
-		return value, "", nil
+		return []string{value}, "", nil
 	}
 	if !info.Mode().IsRegular() {
-		return "", "", errors.New("密碼檔必須是一般檔案")
+		return nil, "", errors.New("密碼檔必須是一般檔案")
 	}
 	if ext == ".tsv" {
-		return "", value, nil
+		return nil, value, nil
 	}
 	f, err := os.Open(value)
 	if err != nil {
-		return "", "", errors.New("無法開啟密碼檔，請確認讀取權限")
+		return nil, "", errors.New("無法開啟密碼檔，請確認讀取權限")
 	}
 	defer f.Close()
 	lines := bufio.NewScanner(f)
-	if lines.Scan() {
-		password = strings.TrimPrefix(lines.Text(), "\uFEFF")
+	first := true
+	for len(passwords) < maxPasswords && lines.Scan() {
+		line := lines.Text()
+		if first {
+			line = strings.TrimPrefix(line, "\uFEFF")
+			first = false
+		}
+		if line == "" {
+			continue
+		}
+		if !utf8.ValidString(line) || strings.ContainsAny(line, "\x00\r") {
+			return nil, "", errors.New("密碼檔必須是 UTF-8 文字，每行一組密碼")
+		}
+		passwords = append(passwords, line)
 	}
-	if password == "" || !utf8.ValidString(password) || strings.ContainsAny(password, "\x00\r") || lines.Scan() || lines.Err() != nil {
-		return "", "", errors.New("密碼檔必須是單行、非空的 UTF-8 文字")
+	if len(passwords) < maxPasswords && lines.Err() != nil {
+		return nil, "", errors.New("無法讀取密碼檔，請確認檔案內容")
 	}
-	return password, "", nil
+	if len(passwords) == 0 {
+		return nil, "", errors.New("密碼檔必須包含至少一組非空的 UTF-8 密碼")
+	}
+	return passwords, "", nil
 }
 
 type rules map[target]*entry

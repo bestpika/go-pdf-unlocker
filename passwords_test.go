@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -31,8 +32,9 @@ func TestPasswordFiles(t *testing.T) {
 		t.Fatal("應補列到指定的密碼表")
 	}
 	put(t, dir, "空白.txt", nil)
-	put(t, dir, "多行", []byte("line1\nline2"))
-	for _, invalid := range []string{"空白.txt", "多行", "不存在.tsv", "./找不到", root} {
+	put(t, dir, "無效", []byte{0xff, 0xfe})
+	put(t, dir, "含NUL", []byte("a\x00b"))
+	for _, invalid := range []string{"空白.txt", "無效", "含NUL", "不存在.tsv", "./找不到", root} {
 		if cli([]string{"-path", root, "-pswd", invalid}, &log) != 2 {
 			t.Fatalf("應拒絕無效密碼檔：%s", invalid)
 		}
@@ -88,12 +90,49 @@ func TestDefaultPasswordFile(t *testing.T) {
 	absent(t, root, "b-unlocked.pdf")
 	absent(t, root, "passwords.tsv")
 
-	put(t, root, "password.txt", []byte("line1\nline2"))
-	batch(t, root, false, 2)
-	absent(t, root, "passwords.tsv")
-	put(t, root, "passwords.tsv", []byte("filename\tpassword\nb.pdf\ttable-pass\n"))
-	batch(t, root, false, 0)
+	put(t, root, "c.pdf", makePDF(t, "second"))
+	put(t, root, "password.txt", []byte("wrong\n\n表單密碼\ntable-pass\nsecond\n"))
+	if cli([]string{"-path", root}, &log) != 0 {
+		t.Fatal(log.String())
+	}
 	get(t, root, "b-unlocked.pdf")
+	get(t, root, "c-unlocked.pdf")
+	absent(t, root, "passwords.tsv")
+
+	put(t, root, "d.pdf", makePDF(t, "table-pass"))
+	put(t, root, "passwords.tsv", []byte("filename\tpassword\nd.pdf\ttable-pass\n"))
+	put(t, root, "password.txt", []byte("wrong\n"))
+	batch(t, root, false, 0)
+	get(t, root, "d-unlocked.pdf")
+}
+
+func TestPasswordLimit(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "a.pdf", makePDF(t, "第11組"))
+	lines := make([]string, 0, 11)
+	for i := 0; i < 10; i++ {
+		lines = append(lines, fmt.Sprintf("錯誤%d", i))
+	}
+	lines = append(lines, "第11組")
+	put(t, root, "password.txt", []byte(strings.Join(lines, "\n")))
+	log := batch(t, root, false, 1)
+	if !strings.Contains(log, "解鎖失敗：1") || strings.Contains(log, "第11組") {
+		t.Fatal(log)
+	}
+	absent(t, root, "a-unlocked.pdf")
+}
+
+func TestPasswordFileArgument(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "pdfs")
+	put(t, root, "a.pdf", makePDF(t, "第二組"))
+	put(t, dir, "多組.txt", []byte("第一組\n第二組\n"))
+	var log bytes.Buffer
+	if cli([]string{"-path", root, "-pswd", filepath.Join(dir, "多組.txt")}, &log) != 0 {
+		t.Fatal(log.String())
+	}
+	get(t, root, "a-unlocked.pdf")
+	absent(t, root, "passwords.tsv")
 }
 
 func TestPathScope(t *testing.T) {
